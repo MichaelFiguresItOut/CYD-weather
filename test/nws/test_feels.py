@@ -2,17 +2,25 @@
 """Phase 5 host-side tests: NWS feels-like + dashboard source acceptance.
 
 Mirrors 1:1 the pure logic added to src/nws_station.cpp (Phase 5):
-  nwsWindChillF / nwsHeatIndexF / nwsFeelsLikeF, the unit-aware obs value
-  parsing (nwsObsNum / nwsObsValueF2C / nwsObsWindMph), the acceptance rule
-  (nwsObsUsable + nwsObsHasValidTemp), and the preferred->backup resolution
-  order used by fetchWeather().
+  nwsWindChillF / nwsHeatIndexF / nwsFeelsLikeF,
+  the unit-aware obs value parsing (nwsObsNum / nwsObsValueF2C /
+  nwsObsWindMph), the acceptance rule (nwsObsUsable + nwsObsHasValidTemp),
+  and the preferred->backup resolution order used by fetchWeather().
 
 Formula references (NWS-published):
   wind chill   T <= 50F, wind >= 3 mph:
                35.74 + 0.6215T - 35.75V^0.16 + 0.4275TV^0.16
   heat index   T >= 80F, RH >= 40%: Rothfusz (2005) regression + the two
                published adjustments: low-humidity (RH < 13%, 80F <= T <= 112F)
-               and high-humidity (RH > 85%, 80F <= T <= 87F).
+               and high-humidity (RH > 85%, 80F <= T <= 87F)
+  moderate     50F < T < 80F: the SAME NWS wind-chill formula extended
+               upward, clamped so the result never exceeds the air temperature
+               (the formula is calibrated for cold air; for warm air at light
+               winds it evaluates above the air temperature, and a cooling index
+               must never read warmer than reality). The clamp also covers
+               calm/light wind, matching what NWS-style apps show in this band.
+               Humidity is deliberately unused here (NWS publishes no
+               moderate-band humidity index).
 Reference values below were computed in Python from those published
 formulas; they pin the firmware port, not just re-derive it.
 
@@ -115,6 +123,11 @@ def nws_feels_like_f(temp_f, wind_mph, rh):
         return nws_wind_chill_f(temp_f, wind_mph)
     if not math.isnan(rh) and temp_f >= 80.0 and rh >= 40.0:
         return nws_heat_index_f(temp_f, rh)
+    if 50.0 < temp_f < 80.0:
+        # Wind-chill formula extended upward, clamped to <= air temperature.
+        if math.isfinite(wind_mph) and wind_mph >= 0.0:
+            return min(temp_f, nws_wind_chill_f(temp_f, wind_mph))
+        return temp_f
     return temp_f
 
 
@@ -168,8 +181,11 @@ def test_feels_like_dispatch():
     assert f(40, 2, 50) == 40
     # Cold with missing wind -> air temperature
     assert f(40, NAN, 50) == 40
-    # Above 50F -> never wind chill, even with strong wind
-    assert f(51, 30, 90) == 51
+    # Above 50F -> the wind-chill rule with its >= 3 mph gate no longer
+    # applies, but the same formula serves the moderate band: at 51F/30mph
+    # it still cools below the air temperature (43.40); with no wind gate,
+    # the clamp covers calm/light wind instead.
+    assert approx(f(51, 30, 90), 43.4020)
     # Heat index (hot + humid enough)
     assert approx(f(90, NAN, 50), 94.60)
     assert approx(f(90, 10, 50), 94.60)         # wind irrelevant for heat index
@@ -178,16 +194,74 @@ def test_feels_like_dispatch():
                                                # (the low-RH adjustment lives in
                                                # nws_heat_index_f itself, tested above)
     assert approx(f(115, NAN, 40), nws_heat_index_f(115, 40))
-    # Below 80F -> never heat index, even with high RH
-    assert f(79, 5, 90) == 79
+    # Below 80F -> the heat index never applies, even with high RH; the
+    # moderate band ignores humidity entirely: at 79F the extended wind
+    # chill reads above air temp at 5 mph, so the clamp pins it to 79.
+    assert approx(f(79, 5, 90), 79.0)
     # 80F but RH below 40% -> air temperature
     assert f(90, 5, 39) == 90
     # Hot with missing RH -> air temperature
     assert f(95, 10, NAN) == 95
-    # Mild mid-range -> air temperature
-    assert f(65, 10, 50) == 65
+    # Moderate range (50F, 80F) -> extended wind-chill formula clamped to
+    # <= air temperature; humidity is irrelevant in this band.
+    assert approx(f(65, 10, 50), 64.6282)     # windy enough -> below air temp
+    assert approx(f(50.1, 5, 60), 48.3354)    # just inside the range, below air temp
+    assert approx(f(79.9, 8, 70), 79.9)       # just inside, light wind -> clamped to air temp
+    assert approx(f(57.2, 24, 45), 52.5054)   # the real-world 2026-12-07 14:19 case
+    # Moderate with missing / invalid wind -> air temperature; RH unused.
+    assert f(65, NAN, 50) == 65
+    assert approx(f(65, 10, NAN), 64.6282)     # RH no longer matters in the band
+    assert approx(f(65, 10, 101), 64.6282)     # RH > 100% no longer triggers the fallback
+    assert approx(f(65, 10, -1), 64.6282)      # RH < 0% likewise
+    assert f(65, -3, 50) == 65                # negative wind
+    assert f(65, float("inf"), 50) == 65      # non-finite wind
+    # Boundaries: 50F is cold (wind chill if windy, else air temperature),
+    # 80F is hot (heat index if humid enough, else air temperature); neither
+    # endpoint is in the moderate (50F, 80F) open interval.
+    assert approx(f(50, 10, 50), 46.0368)     # wind chill applies at 50F
+    assert f(50, 2, 50) == 50                 # 50F, wind < 3 mph -> air temp
+    assert f(50, NAN, 50) == 50               # 50F, missing wind -> air temp
+    assert approx(f(80, 10, 40), 79.9294)     # heat index applies at 80F
+    assert f(80, 10, 39) == 80                # 80F, RH < 40% -> air temp
     # NaN temperature passes through (caller should not use such an obs)
     assert math.isnan(f(NAN, 10, 50))
+
+
+def test_moderate_range():
+    # Moderate band (50F < T < 80F): the same published NWS wind-chill
+    # formula as the cold band, clamped to never exceed the air temperature.
+    # Tuples are (tempF, windMph) -> expected feels (F). The list covers:
+    # strong wind cooling below air temp, the clamp at light/calm wind, the
+    # formula crossing the air temperature (crossover ~4 mph at 57.2F, ~8.1
+    # mph at 65F), and continuity with the cold band (51F/30mph now reads the
+    # same wind chill value the cold band would produce at that wind).
+    for t, v, want in [(65.0, 10.0, 64.6282),
+                       (65.0, 30.0, 62.4164),
+                       (50.1, 5.0, 48.3354),
+                       (51.0, 30.0, 43.4020),
+                       (57.2, 24.0, 52.5054),   # the real 2026-12-07 14:19 case
+                       (55.0, 8.0, 52.8543),    # near the 57.2F crossover wind
+                       (65.0, 0.0, 65.0),        # calm -> clamp to air temp
+                       (65.0, 3.0, 65.0),        # below crossover -> clamp
+                       (79.9, 8.0, 79.9),        # near the 80F edge, light wind
+                       (52.0, 30.0, 44.7601)]:
+        got = nws_feels_like_f(t, v, 50.0)
+        assert approx(got, want), f"feels({t},{v}) = {got}, want {want}"
+
+
+def test_moderate_range_clamp_and_fallback():
+    # The clamp must hold across the whole band: with wind light enough that
+    # the raw formula exceeds the air temperature, the result is exactly the
+    # air temperature (never warmer). Missing/invalid wind falls back to the
+    # air temperature, never a NaN/inf leak. Humidity never affects the band.
+    for t in (50.1, 55.0, 60.0, 65.0, 70.0, 79.9):
+        assert nws_feels_like_f(t, 0.0, 50.0) == t, f"calm air at {t}F"
+        assert nws_feels_like_f(t, NAN, 50.0) == t, f"missing wind at {t}F"
+        assert nws_feels_like_f(t, -3.0, 50.0) == t, f"negative wind at {t}F"
+        assert nws_feels_like_f(t, float("inf"), 50.0) == t, f"inf wind at {t}F"
+        # RH has no effect anywhere in the band.
+        assert nws_feels_like_f(t, 10.0, NAN) == nws_feels_like_f(t, 10.0, 100.0)
+    assert math.isnan(nws_feels_like_f(NAN, 10.0, 50.0))  # invalid temp -> invalid
 
 
 def test_low_rh_adjustment_boundaries():
@@ -297,7 +371,11 @@ def test_dashboard_values_from_obs():
     temp_f = c_to_f(st["obsTempC"])
     feels_f = nws_feels_like_f(temp_f, st["obsWindMph"], st["obsRelHum"])
     assert approx(temp_f, 60.08, 0.01)
-    assert feels_f == temp_f          # mild: 50F < T < 80F -> air temperature
+    # Moderate (50F < T < 80F) -> the extended wind-chill formula clamped
+    # to <= the air temperature. Here 4.97 mph is just past the ~4 mph
+    # crossover for 60F, so the clamp is barely active:
+    # WC(60.08F, 4.97mph) = 60.0701, a rounding below the air temperature.
+    assert approx(feels_f, 60.0701)
     # Cold + windy obs -> wind chill is what the dog outfit and screen see:
     # -1.1111 C is 30.0 F to float precision, so the pinned WC(30,10) applies.
     cold = {"obsTempC": -1.1111, "obsWindMph": 10.0, "obsRelHum": 50.0}
@@ -309,6 +387,8 @@ def test_dashboard_values_from_obs():
 if __name__ == "__main__":
     test_wind_chill_formula()
     test_heat_index_formula()
+    test_moderate_range()
+    test_moderate_range_clamp_and_fallback()
     test_low_rh_adjustment_boundaries()
     test_high_rh_adjustment_boundaries()
     test_feels_like_dispatch()

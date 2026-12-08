@@ -134,10 +134,13 @@ int nwsFindUsable(const NwsStation* list, int n);
 //  latest observation is both usable (nwsObsUsable: fresh, NTP-synced age)
 //  and carries a valid temperature (nwsObsHasValidTemp). If none qualifies,
 //  the Open-Meteo reading stays. Feels-like is NWS wind chill (T <= 50F,
-//  wind >= 3 mph) or NWS heat index (T >= 80F, RH >= 40%), else the air
-//  temperature itself - always computed from the same observation, never
-//  mixed with Open-Meteo's apparent temperature. All three functions below
-//  are pure (no network/NVS) and host-testable (test/nws/test_feels.py).
+//  wind >= 3 mph), NWS heat index (T >= 80F, RH >= 40%), or the same
+//  wind-chill formula extended into the moderate range (50F < T < 80F,
+//  clamped so it never exceeds the air temperature; falls back to the air
+//  temperature when wind is missing or invalid) - always computed from the
+//  same observation, never mixed with Open-Meteo's apparent temperature. All
+//  functions below are pure (no network/NVS) and host-testable
+//  (test/nws/test_feels.py).
 // ---------------------------------------------------------------------------
 
 // True when the observation carries a real temperature value.
@@ -153,8 +156,11 @@ float nwsHeatIndexF(float tempF, float relHumPct);
 
 // NWS "feels-like" (F) for one observation: wind chill when temp <= 50F
 // and wind >= 3 mph, heat index when temp >= 80F and RH >= 40%, otherwise
-// the air temperature itself. A NaN wind/RH input makes the corresponding
-// term inapplicable (falls through to air temperature).
+// the air temperature itself. In the moderate range (50F < temp < 80F) the
+// wind-chill formula is extended upward but clamped so the result never
+// exceeds the air temperature (a cooling index never reads warmer than
+// reality). A NaN/invalid wind or RH input makes the corresponding term
+// inapplicable (falls through to air temperature).
 float nwsFeelsLikeF(float tempF, float windMph, float relHumPct);
 
 // ---------------------------------------------------------------------------

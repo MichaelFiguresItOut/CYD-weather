@@ -24,7 +24,7 @@ This file is the shared reference for future work: read it first in any new thre
 - `lib/puff/` — vendored Mark Adler `puff.c/h` (public-domain minimal DEFLATE inflater; the core's zlib is not linked into the app)
 - `test/test_decoder.py` — host-side validation of the decode + composite pipeline against PIL for all 17 outfit PNGs (`python test/test_decoder.py`; ~206k px checked)
 - `test/tz_verify.py` — host-side timezone verification: mirrors the C++ catalog + `localOffsetSec()` DST math and hourly-sweeps 2024–2033 for all 18 catalog zones against Python `zoneinfo` (IANA tzdb) (`python test/tz_verify.py`; ~1.58M samples, all must match)
-- `test/nws/` — host-side NWS tests, each a 1:1 Python mirror of the pure logic in `src/nws_station.cpp` (`python test/nws/<script>.py`): `test_rank.py` (Phase 6.5 distance/freshness quality ranking, incl. the spec's worked example), `test_fallback.py` (Phase 4 backup-list building, observation usability and preferred→backup resolution), `test_feels.py` (Phase 5 NWS feels-like — wind chill / heat index — unit-aware observation parsing and dashboard source acceptance), `test_chunked.py` (the chunked `nwsGetCapped()` decoder against real wire bytes pulled from api.weather.gov), `test_trim.py` (the `trimFeatures()` character scanner); captured NWS point/station responses live in the same directory
+- `test/nws/` — host-side NWS tests, each a 1:1 Python mirror of the pure logic in `src/nws_station.cpp` (`python test/nws/<script>.py`): `test_rank.py` (Phase 6.5 distance/freshness quality ranking, incl. the spec's worked example), `test_fallback.py` (Phase 4 backup-list building, observation usability and preferred→backup resolution), `test_feels.py` (Phase 5 NWS feels-like — wind chill / heat index / wind-chill extension for the moderate band — unit-aware observation parsing and dashboard source acceptance), `test_chunked.py` (the chunked `nwsGetCapped()` decoder against real wire bytes pulled from api.weather.gov), `test_trim.py` (the `trimFeatures()` character scanner); captured NWS point/station responses live in the same directory
 - `test/capture_boot.py` / `test/enter_download_mode.py` — pyserial helpers over COM4: reset + capture boot log / force download mode (the force-download-mode path does NOT work on this board — use the manual button dance, see Build & flash)
 - `tools/make_nunito_bff.py` — rasterizes Nunito (weight 700) at em sizes 10/13/20/48 into BFF blobs → rewrites `src/nunito_bff.h` (needs Pillow; font source `tools/fonts/Nunito-wght.ttf`)
 - `tools/check_bff_space.py` — host-side verification: mimics `BFFfont` parsing exactly, decodes every glyph of every master against re-rasterized ground truth (`bad glyphs: 0/95` per master = good; exit code 1 on any mismatch)
@@ -384,6 +384,64 @@ see Data sources & timing.)
   `loop()` refetches immediately on the sync transition. Clock display is H:MM AM/PM
   and repaints only when the minute changes (checked once per second in `loop()`);
   touch = immediate refetch.
+
+### Feels-Like Temperature Calculation
+
+The dashboard's FEELS value (`wx.feelsLike`, feeding both the FEELS display
+and the dog-outfit selection chart above) is computed from the **same** NWS
+observation as the displayed temperature — `nwsFeelsLikeF()` in
+`src/nws_station.cpp`, mirrored 1:1 in `test/nws/test_feels.py`. Two of the
+rules are the NWS-published indices. The moderate-range rule extends the
+published wind-chill formula upward — NWS publishes no index for
+50F < T < 80F.
+
+Precedence (first match wins):
+
+1. **NWS wind chill** — air temperature ≤ 50F *and* sustained wind speed ≥ 3
+   mph (the formula's published applicability limits):
+   `WC = 35.74 + 0.6215T − 35.75v^0.16 + 0.4275Tv^0.16` (T in °F, v in mph).
+2. **NWS heat index** — air temperature ≥ 80F *and* relative humidity ≥ 40%:
+   the Rothfusz (2005) regression in °F/% plus the two published NWS
+   adjustments (low humidity: RH < 13%, 80F ≤ T ≤ 112F; high humidity:
+   RH > 85%, 80F ≤ T ≤ 87F).
+3. **Moderate range (50F < T < 80F): wind-chill extension, clamped** —
+   open interval; exactly 50F and 80F are handled by rules 1/2, falling
+   through to rule 4 when their conditions are not met. The rule is
+   `feels = min(T, WC(T, v))` using the same published wind-chill formula
+   as rule 1. The clamp is essential: the formula is calibrated for cold
+   air, so for warm air at light winds it evaluates *above* the air
+   temperature, and a cooling index must never read warmer than reality.
+   The clamp also covers calm/light wind generally — there the band behaves
+   as feels = air temperature, matching what NWS-style apps show in this
+   band. Humidity is deliberately unused here: NWS publishes no moderate-
+   band humidity index, and below 80F humidity's comfort effect is marginal.
+4. **Air temperature** — cold without enough wind, hot without enough
+   humidity, or missing/invalid wind (non-finite, negative) in the moderate
+   range.
+
+Why the wind-chill extension (changed 2026-12-08): the moderate band
+previously used the Steadman (1984) shade apparent temperature
+(`AT = −2.7 + 1.04T + 0.2e − 0.65v`, metric units inside), whose wind
+term (−0.65 °C per 1 m/s ≈ −2.1 °F per mph) reads far too cold for felt
+comfort in the 50s–70s°F: an observation of 57.2F / 24 mph displayed 43.6F
+while people perceived ~52–57F. The extension shows 52.5F for that same
+observation — calm days show the air temperature, breezy days dip a few
+degrees — and it is continuous at the 50F boundary (the exact same formula
+as the cold band), where the Steadman model produced a discontinuity
+instead.
+
+References:
+
+- NWS wind chill formula (rule 1 and 3): see e.g.
+  `https://www.weather.gov/safety/windchill`.
+- Steadman, R. G. (1984). "A Universal Scale of Apparent Temperature."
+  *Journal of Climate and Applied Meteorology*, Volume 23, Issue 12,
+  pages 1674–1687. (Superseded for the moderate band; kept for history.)
+  DOI: `https://doi.org/10.1175/1520-0450(1984)023<1674:AUSOAT>2.0.CO;2`
+- Bowen, B. M. (1990). *Los Alamos Climatology*. Los Alamos National
+  Laboratory, Report LA-11735-MS, Section 2.10, page 68 (accessible
+  reference documenting the shade formula and variable units):
+  <https://hwbdocs.env.nm.gov/Los%20Alamos%20National%20Labs/TA%2021/10403.pdf>
 
 ## Configuration
 All user-adjustable settings live in `src/config.{h,cpp}` — one `UserSettings`

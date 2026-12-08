@@ -552,6 +552,19 @@ float nwsHeatIndexF(float tempF, float relHumPct) {
   return hi;
 }
 
+// Moderate-range (50F < T < 80F) feels-like: the same NWS wind-chill
+// formula extended upward, clamped so it can never exceed the air
+// temperature. The wind-chill formula is calibrated for cold air; for
+// warm air at light winds it evaluates above the air temperature, and a
+// cooling index must never read warmer than reality - hence the min() clamp
+// (which also covers calm/light wind automatically: there it clamps to the
+// air temperature, matching what NWS-style apps show in this band). The
+// clamp boundary is smooth: the formula crosses the air temperature at the
+// same wind speed where its cooling term balances out (e.g. ~4 mph at
+// 57F, ~8 mph at 65F). Humidity is deliberately unused here - NWS publishes
+// no moderate-band humidity index, and below 80F its comfort effect is
+// marginal. Missing or invalid wind (non-finite, negative) falls back to
+// the air temperature.
 float nwsFeelsLikeF(float tempF, float windMph, float relHumPct) {
   if (isnan(tempF)) return tempF;
   // Cold, windy -> wind chill (the published applicability limits).
@@ -560,7 +573,16 @@ float nwsFeelsLikeF(float tempF, float windMph, float relHumPct) {
   // Hot and humid enough -> heat index.
   if (!isnan(relHumPct) && tempF >= 80.0f && relHumPct >= 40.0f)
     return nwsHeatIndexF(tempF, relHumPct);
-  return tempF;   // in between, or missing inputs: air temperature
+  // Moderate range (50F, 80F): wind-chill formula clamped to <= air temp.
+  if (tempF > 50.0f && tempF < 80.0f) {
+    if (isfinite(windMph) && windMph >= 0.0f) {
+      const float wc = nwsWindChillF(tempF, windMph);
+      return wc < tempF ? wc : tempF;
+    }
+    return tempF;
+  }
+  return tempF;   // cold without enough wind, hot without enough humidity,
+                  // or missing wind: air temperature
 }
 
 // ---------------------------------------------------------------------------
