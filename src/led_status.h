@@ -72,5 +72,10 @@ void ledAdvisoryOff();
 // pins when the state actually changes.
 void ledRecompute();
 
+// Force every channel off and mark the state OFF regardless of conditions
+// (used by the power-off path before deep sleep — no status color may stay
+// lit while the board is asleep). A later ledRecompute() can light it again.
+void ledAllOff();
+
 // State currently presented on the LED.
 LedState ledState();

@@ -512,7 +512,7 @@ instance (`userSettings`), initialized with the defaults in `config.cpp`:
 ## Settings app (touchscreen)
 Full-screen modal UI (`src/settings.{h,cpp}`), entered from the **SETTINGS** button (top-right corner) of the THEME picker; `< BACK` walks one level back at a time, the main page's `< BACK` returns to the picker and repaints the dashboard. While active, `touch.cpp` routes every touch to the settings app (`settingsTouch()`) and `main.cpp` suppresses dashboard redraws. Every change is written to NVS (`cydwx`) immediately — there is no Apply step (spec requirement).
 
-Main page: five section tiles.
+Main page: five section tiles, plus a red **POWER** pill in the header's top-right slot (MAIN page only). It opens a confirmation page (what shutdown does, and that the RESET button — the one closer to the board edge — powers the CYD back on); `< BACK` cancels. Confirming shows a brief `POWERING OFF...` message, then puts the ST7789 to sleep (`tft.sleep()` — backlight PWM duty 0 through the existing Light_PWM wiring + SLPIN), turns the radios off (`WiFi.disconnect(true)` + `WiFi.mode(WIFI_OFF)`, `btStop()`, status LED dark via `ledAllOff()`) and enters deep sleep with no wake sources (`esp_deep_sleep_start()`), dropping board draw below the IP5306 battery-pack auto-off threshold (~45 mA / ~32 s cutoff); pressing the RESET button resets the board and it boots from scratch.
 
 | Section | Rows | Behavior |
 |---|---|---|

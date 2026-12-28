@@ -20,6 +20,11 @@
 //    TEMP RANGES  - the six dog-outfit temperature-band limits (sliders,
 //                   band-name tap = full-screen outfit preview)
 //
+//  The MAIN page header carries a red POWER pill (top-right slot, MAIN only):
+//  it opens a confirmation page; confirming sleeps the display, kills the
+//  backlight and radios, then deep-sleeps with no wake sources
+//  (powerOffBoard). The RESET button (near the board edge) powers it back on.
+//
 //  Navigation: every screen has < BACK; deeper screens (theme list, timezone
 //  pages, scan results) go back to their section page; the sections go back
 //  to the main page; the main page goes back to the THEME picker.

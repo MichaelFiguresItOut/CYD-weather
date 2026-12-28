@@ -3,7 +3,9 @@
 //  the THEME picker's top bar (touch.cpp routes the tap here).
 //
 //  Pages (row-tap navigation, every page has "< BACK"):
-//    MAIN         – APPEARANCE / LOCATION / WI-FI / STATIONS
+//    MAIN         – APPEARANCE / LOCATION / WI-FI / STATIONS + the red POWER
+//                   pill (top-right header slot): confirmation page, then
+//                   clean shutdown into deep sleep (powerOffBoard below)
 //    APPEARANCE   – theme (cycles 4), °F/°C, 12/24 h, date format
 //    LOCATION     – current location (display), ADD LOCATION (QWERTY +
 //                   geocode lookup), SAVE CURRENT + the up-to-3 saved
@@ -41,6 +43,7 @@
 #include "touch.h"
 
 #include <WiFi.h>
+#include <esp_sleep.h>   // esp_deep_sleep_start() (POWER button)
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -166,8 +169,9 @@ bool scanning = false;
 char wifiMsg[48] = "";        // transient status ("JOINING...", "FAILED", ...)
 // What the confirmation page (PAGE_CONFIRM) is asking about: which section
 // the red CLEAR / RESET button would clear (RT_PROFILE: Phase 7, erase one
-// saved profile; profClearIdx names the slot).
-enum ResetTarget { RT_NONE, RT_LOCATION, RT_WIFI, RT_PROFILE };
+// saved profile; profClearIdx names the slot) — or RT_POWER: confirm the
+// board shutdown (the POWER pill on the MAIN page).
+enum ResetTarget { RT_NONE, RT_LOCATION, RT_WIFI, RT_PROFILE, RT_POWER };
 int  resetTarget = RT_NONE;
 int  profClearIdx = -1;        // profile slot the CLEAR confirmation is about
 char profMsg[48] = "";         // LOCATION page bottom status line (result)
@@ -572,6 +576,15 @@ void drawTempPreview() {
 void drawMain() {
   tft.fillRect(0, HDR_H, 320, 240 - HDR_H, colBg);
   drawHeader("SETTINGS", false);
+  // The POWER pill lives in the header's fixed top-right slot — only the
+  // MAIN page draws it (hit-tested by headerBtnAt's ">" slot, see handleTap).
+  // Danger red like the CLEAR / RESET buttons: it leads to a shutdown.
+  tft.fillRoundRect(BTN_NEXT_X, 2, BTN_NEXT_W, BTN_H, 5, colDanger);
+  tft.drawRoundRect(BTN_NEXT_X, 2, BTN_NEXT_W, BTN_H, 5, colDangerBd);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextSize(1);
+  tft.setTextColor(C(0xFF, 0xFF, 0xFF));
+  tft.drawString("POWER", BTN_NEXT_X + BTN_NEXT_W / 2, 13);
   const char* items[5][2] = {
     { "APPEARANCE",  "theme - units - clock - date" },
     { "LOCATION",    "add / save locations - zone" },
@@ -809,6 +822,7 @@ void drawWifi() {
 void drawConfirm() {
   tft.fillRect(0, HDR_H, 320, 240 - HDR_H, colBg);
   const char* title =
+      (resetTarget == RT_POWER)    ? "POWER OFF" :
       (resetTarget == RT_LOCATION) ? "CLEAR LOCATION" :
       (resetTarget == RT_PROFILE)  ? "CLEAR PROFILE" : "RESET WI-FI";
   drawHeader(title, false);
@@ -821,6 +835,13 @@ void drawConfirm() {
       lines[2] = "place name. The location";
       lines[3] = "becomes UNCONFIGURED.";
       lines[4] = "Timezone is not changed.";
+      break;
+    case RT_POWER:
+      lines[0] = "POWERS THE BOARD OFF:";
+      lines[1] = "DISPLAY SLEEPS, BACKLIGHT";
+      lines[2] = "AND RADIOS TURN OFF.";
+      lines[3] = "TO POWER BACK ON, PRESS";
+      lines[4] = "RESET (NEAR THE EDGE)";   // hint line: which button
       break;
     case RT_WIFI:
     default:
@@ -848,7 +869,7 @@ void drawConfirm() {
     tft.setTextColor(i < 4 ? C(0xFF, 0xFF, 0xFF) : colHint);
     tft.drawString(lines[i], 10, 46 + i * 20);
   }
-  drawResetButton("RESET / CLEAR");
+  drawResetButton(resetTarget == RT_POWER ? "POWER OFF" : "RESET / CLEAR");
   drawFooter("PRESS < BACK TO CANCEL");
 }
 
@@ -1892,6 +1913,31 @@ void restoreProfile(int i) {
   ledActivityEnd();
 }
 
+// Confirmed board shutdown (POWER OFF on the confirmation page): display
+// sleep (tft.sleep(): backlight PWM duty 0 via the existing Light_PWM wiring
+// + ST7789 SLPIN), radios off (Wi-Fi disconnected + WIFI_OFF, Bluetooth
+// stopped — a no-op when the controller was never started) and deep sleep
+// with no wake sources, so board draw stays below the IP5306 battery-pack
+// auto-off threshold (~45 mA / ~32 s cutoff). Nothing returns: pressing the
+// RESET button (the one closer to the board edge) powers the board back on.
+void powerOffBoard() {
+  // Brief on-screen confirmation before the display goes dark.
+  tft.fillRect(0, HDR_H, 320, 240 - HDR_H, colBg);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextSize(2);
+  tft.setTextColor(colBgTxt);
+  tft.drawString("POWERING OFF...", 160, 133);
+  Serial.println("[PWR] power off: display sleep, radios off, deep sleep");
+  Serial.flush();
+  delay(500);
+  ledAllOff();            // status LED dark before the board sleeps
+  tft.sleep();            // backlight duty 0 + ST7789 SLPIN (sleep mode)
+  WiFi.disconnect(true);  // drop the link and the stored AP session
+  WiFi.mode(WIFI_OFF);    // radio fully off
+  btStop();               // Bluetooth controller off (safe no-op if unused)
+  esp_deep_sleep_start(); // no wake sources; battery button = power/reset
+}
+
 // --- Touch routing -------------------------------------------------------
 
 // Row under y (0..4), -1 when outside the row band.
@@ -1943,7 +1989,8 @@ void handleTap(int16_t x, int16_t y) {
         int t = resetTarget;
         resetTarget = RT_NONE;
         profClearIdx = -1;
-        page = (t == RT_WIFI) ? PAGE_WIFI : PAGE_WEATHER;
+        page = (t == RT_WIFI)  ? PAGE_WIFI :
+               (t == RT_POWER) ? PAGE_MAIN : PAGE_WEATHER;
         sGrid = 0;
         draw();
         break;
@@ -1951,7 +1998,13 @@ void handleTap(int16_t x, int16_t y) {
     }
     return;
   }
-  if (hb == 2) {   // ">" (SCAN page / location results)
+  if (hb == 2) {   // ">" (SCAN page / location results) / POWER (MAIN)
+    if (page == PAGE_MAIN) {   // top-right POWER pill: confirm first
+      resetTarget = RT_POWER;
+      page = PAGE_CONFIRM;
+      draw();
+      return;
+    }
     if (page == PAGE_SCAN && scanPage < scanPageCount() - 1) {
       scanPage++;
       draw();
@@ -2022,6 +2075,9 @@ void handleTap(int16_t x, int16_t y) {
             page = PAGE_WEATHER; sGrid = 3 + cidx;
             break;
           }
+          case RT_POWER:       // confirmed shutdown — never returns
+            powerOffBoard();
+            break;
         }
         resetTarget = RT_NONE;
         draw();

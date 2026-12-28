@@ -100,6 +100,10 @@ void ledAdvisoryOff() {
   if (s_advisory) { s_advisory = false; ledRecompute(); }
 }
 
+void ledAllOff() {
+  apply(LedState::OFF);   // all channels to LED_PWM_OFF, state := OFF
+}
+
 void ledRecompute() {
   const bool activity = (s_activity > 0);
   // Persistent attention conditions — re-derived on every recompute from
