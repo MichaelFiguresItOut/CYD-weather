@@ -1,12 +1,16 @@
 // ---------------------------------------------------------------------------
 //  NWS active alerts - see nws_alerts.h.
 //
-//  One HTTPS GET per fetch, scoped HTTP client, byte-capped body (NWS
-//  pretty-prints, ~3 KB raw per alert) and a DeserializationFilter that
-//  keeps only features[].properties. The cache is rewritten in place and
-//  committed only after a fully parsed response, so every failure path
-//  (network, HTTP error, parse error, truncated body) keeps whatever was
-//  there before.
+//  One HTTPS GET per fetch, scoped HTTP client, byte-capped body and a
+//  DeserializationFilter that keeps only features[].properties. The request
+//  asks for gzip: NWS compresses the feed ~6x (a 31 KB pretty-printed
+//  multi-alert day arrives as ~5 KB), which keeps the download small enough
+//  for this board's fragmented heap -- the uncompressed whole-body String
+//  used to die mid-growth. The gzip body is inflated with the vendored puff
+//  (lib/puff) into an exact-size buffer before parsing. The cache is
+//  rewritten in place and committed only after a fully parsed response, so
+//  every failure path (network, HTTP error, inflate error, parse error,
+//  truncated body) keeps whatever was there before.
 // ---------------------------------------------------------------------------
 
 #include "nws_alerts.h"
@@ -27,23 +31,16 @@
 #include "wifi_conn.h"   // wifiEnsureConnected()
 #include "time_util.h"   // makeUtcTime()
 
+// puff() inflates raw DEFLATE only (no gzip wrapper handling, no checksum) --
+// the vendored Mark Adler puff.c from lib/puff (see platformio.ini), same as
+// dog_image.cpp. alertsInflateGzip() strips the gzip wrapper around it.
+extern "C" int puff(unsigned char *dest, unsigned long *destlen,
+                    const unsigned char *source, unsigned long *sourcelen);
+
 static const char* NWS_UA =
     "CYD-Weather/1.0 (personal ESP32 weather dashboard)";
 static const uint16_t NWS_HTTP_TIMEOUT_MS = 5000;   // connect + read timeout
 static const unsigned long NWS_HTTP_HANDSHAKE_S = 10;
-
-// Byte cap on the download. 32 KB covers a heavy multi-alert storm for one
-// point; when the cap is hit mid-document the parse fails and the previous
-// cache is kept (safe). The parsed JsonDocument stays small because the
-// deserialization filter keeps only features[].properties, and it is freed
-// when alertsFetch() returns (same pattern as weather.cpp).
-static const size_t ALERTS_BODY_CAP = 32768;
-// Pre-sized body buffer (alertsGetCapped). String growth is otherwise
-// ~16-byte-at-a-time reallocs (a 19 KB body is ~1200 reallocs); when the
-// heap is fragmented one of those fails and concat() stops appending
-// silently, leaving a truncated body that then fails to parse. One
-// allocation up front covers a typical metro-area feed (3-5 alerts).
-static const size_t ALERTS_BODY_RESERVE = 20480;
 
 // ---------------------------------------------------------------------------
 //  Cache + cadence state
@@ -374,11 +371,22 @@ static long parseIso8601(const char* s) {
 //  HTTP plumbing (nws_station.cpp pattern: scoped client, bounded timeouts)
 // ---------------------------------------------------------------------------
 
-// HTTPS GET with a byte cap on the body. Returns the HTTP status code
-// (0 = transport failure); `body` is written only on 200. Chunked transfer
-// encoding is decoded by hand — the HTTPClient stream carries the raw chunk
-// framing, only getString() decodes it (see the note in nws_station.cpp).
-static int alertsGetCapped(const char* url, String& body, size_t cap) {
+// HTTPS GET of the alerts feed; `body` receives the raw response bytes
+// (gzip when NWS compresses -- alertsFetch() inflates it). Returns the HTTP
+// status code on a complete body, the HTTP error code on request failure,
+// or -1 when the body did not arrive complete (0 = begin() failure).
+//
+// The body is read with HTTPClient's own getString() reader -- the same path
+// every other fetch in this firmware uses (open-meteo, NBM, METAR, station
+// obs), which decodes both identity and chunked framing. An earlier manual
+// stream-read loop stalled ~1.2 KB into every gzip body on this board with
+// no explanation found, while getString() has always carried the larger
+// bodies here. getString() returns raw bytes (a gzip body stays gzipped)
+// and can come back short silently -- it drops its write errors -- so
+// completeness is re-checked against Content-Length below. An absurdly sized
+// body fails getString()'s reserve and returns empty, which the same check
+// rejects.
+static int alertsGetCapped(const char* url, String& body) {
   WiFiClientSecure client;
   client.setInsecure();   // same self-contained tradeoff as the other clients
   client.setConnectionTimeout(NWS_HTTP_TIMEOUT_MS);
@@ -389,103 +397,98 @@ static int alertsGetCapped(const char* url, String& body, size_t cap) {
   if (!http.begin(client, url)) { http.end(); return 0; }
   http.addHeader("User-Agent", NWS_UA);
   http.addHeader("Accept", "application/geo+json");
+  // NWS gzips this feed ~6x (31 KB -> ~5 KB on a multi-alert day); the small
+  // body is what lets this board's fragmented heap survive the download.
+  // setAcceptEncoding() is the ONLY way to ask for it: addHeader("Accept-
+  // Encoding", ...) is silently dropped (HTTPClient treats it as code-managed)
+  // and the library default "identity;q=1,chunked;q=0.1,*;q=0" REJECTS gzip.
+  http.setAcceptEncoding("gzip");
   const int code = http.GET();
   if (code != HTTP_CODE_OK) { http.end(); return code; }
 
-  WiFiClient* stream = http.getStreamPtr();
-  if (!stream) { http.end(); return 0; }
-  const long expect = http.getSize();   // Content-Length; -1 if chunked / unknown
-  body = "";
-  body.reserve(ALERTS_BODY_RESERVE);    // one allocation up front (see above)
-  size_t total = 0;
-  char buf[256];
-  bool complete = false;   // true only if the full body was received
-
-  int first = -1;   // first non-whitespace body byte
-  for (;;) {
-    const int c = stream->read();
-    if (c < 0) break;
-    if (c != ' ' && c != '\t' && c != '\r' && c != '\n') { first = c; break; }
-  }
-  if (first == '{') {
-    // Plain body (Content-Length): just read it.
-    body += (char)first;
-    total++;
-    while (total < cap) {
-      const int n = stream->readBytes(buf, sizeof(buf));
-      if (n <= 0) break;
-      body.concat(buf, (unsigned int)n);   // exact-length append; not NUL-terminated
-      total += (size_t)n;
-    }
-    // A Content-Length we didn't fill means the connection dropped mid-body
-    // (or the cap was hit): the document is truncated and unparseable.
-    complete = (expect < 0) ? true : (total >= (size_t)expect);
-  } else {
-    // Chunked framing: "<hex-size>\r\n<data>\r\n ... 0\r\n\r\n".
-    bool done = (first < 0);
-    size_t chunkLeft = 0;
-    bool inData = false;
-    while (!done && total < cap) {
-      if (!inData) {
-        // Chunk size line (the first digit may already have been read).
-        char line[32];
-        int ln = 0;
-        if (first >= 0) { line[ln++] = (char)first; first = -1; }
-        bool eol = false;
-        while (ln < (int)sizeof(line) - 1) {
-          const int c = stream->read();
-          if (c < 0) { done = true; break; }
-          line[ln++] = (char)c;
-          if (c == '\n') { eol = true; break; }
-        }
-        if (!eol) { done = true; break; }
-        line[ln] = 0;
-        for (int i = ln - 1; i >= 0 && (line[i] == '\r' || line[i] == '\n'); i--)
-          line[i] = 0;
-        char* semi = strchr(line, ';');   // chunk extensions (NWS sends none)
-        if (semi) *semi = 0;
-        char* endp = nullptr;
-        const unsigned long size = strtoul(line, &endp, 16);
-        if (endp == line || *endp != 0) { done = true; break; }  // not a size
-        if (size == 0) { complete = true; break; }               // terminating chunk
-        chunkLeft = (size_t)size;
-        inData = true;
-        continue;
-      }
-      size_t want = (chunkLeft < cap - total) ? chunkLeft : cap - total;
-      size_t got = 0;
-      while (got < want) {
-        const size_t room = want - got;
-        const int n = stream->readBytes(buf, room < sizeof(buf) ? room : sizeof(buf));
-        if (n <= 0) { done = true; break; }
-        body.concat(buf, (unsigned int)n);
-        got += (size_t)n;
-        total += (size_t)n;
-      }
-      if (done) break;
-      chunkLeft -= got;
-      if (chunkLeft == 0) {
-        stream->read();   // swallow the CRLF after the chunk data
-        stream->read();
-        inData = false;
-      }
-    }
-  }
-  if (body.length() != total) {
-    // String::concat() fails silently on a failed allocation: the stream
-    // read on, but the body froze at the last successfully grown size.
-    // Parsing a truncated body would just yield InvalidInput, so treat
-    // this as a transport failure (the 10 s retry may land on a healthier
-    // heap) and log how much was lost.
-    Serial.printf("[ALERTS] body allocation failure: kept %u of %u bytes, min free %u\n",
-                  (unsigned)body.length(), (unsigned)total,
-                  (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_DEFAULT));
-    body = "";
-    return 0;
-  }
+  const long expect = http.getSize();   // Content-Length; -1 when unknown
+  const uint32_t t0 = millis();
+  body = http.getString();
+  const uint32_t elapsed = millis() - t0;
   http.end();
-  if (!complete) return -1;   // truncated body: a failed fetch, not a 200
+
+  if (expect > 0 && (long)body.length() != expect) {
+    // Short body: the connection dropped mid-transfer, or getString()'s
+    // reserve failed. `elapsed` separates the failure families in the log:
+    // ~NWS_HTTP_TIMEOUT_MS means a read timeout on a stalled socket; a small
+    // value means the server closed early or memory ran out.
+    Serial.printf("[ALERTS] body incomplete: %u of %ld bytes, first=%d, %lums\n",
+                  (unsigned)body.length(), expect,
+                  body.length() ? (unsigned)(uint8_t)body[0] : 0u,
+                  (unsigned long)elapsed);
+    body = "";
+    return -1;
+  }
   return code;
+}
+
+// ---------------------------------------------------------------------------
+//  gzip transport
+// ---------------------------------------------------------------------------
+
+// Sanity bound on the gzip trailer's ISIZE field: a corrupt stream can claim
+// any size up to 4 GB; refuse absurd values instead of malloc()ing them. A
+// real multi-alert storm is tens of KB, so this is pure headroom.
+static const size_t ALERTS_GZ_MAX_OUT = 262144;
+
+// Inflate a gzip body into an exact-size, NUL-terminated buffer (the existing
+// deserializeJson(C-string) path then needs no change). puff() inflates raw
+// DEFLATE only, so the gzip wrapper is stripped here: fixed 10-byte header,
+// optional FEXTRA/FNAME/FCOMMENT/FHCRC fields per FLG, deflate data, and an
+// 8-byte trailer whose last 4 bytes (little endian) are the uncompressed size
+// (ISIZE). CRC32 is not checked: alertsGetCapped's Content-Length accounting
+// already rules out truncation, and a corrupt stream fails the JSON parse.
+static bool alertsInflateGzip(const String& gz, char*& out) {
+  out = nullptr;
+  const size_t n = gz.length();
+  const uint8_t* p = (const uint8_t*)gz.c_str();
+  if (n < 18 || p[0] != 0x1f || p[1] != 0x8b || p[2] != 8) {
+    Serial.println("[ALERTS] gzip: bad header");
+    return false;
+  }
+  size_t dstart = 10;                       // end of the fixed header
+  const uint8_t flg = p[3];
+  if (flg & 0x04) {                         // FEXTRA: XLEN + that many bytes
+    if (n < dstart + 2) { Serial.println("[ALERTS] gzip: bad header"); return false; }
+    const size_t xlen = (size_t)p[dstart] | ((size_t)p[dstart + 1] << 8);
+    dstart += 2 + xlen;
+  }
+  if (flg & 0x08) { while (dstart < n && p[dstart]) dstart++; dstart++; }  // FNAME
+  if (flg & 0x10) { while (dstart < n && p[dstart]) dstart++; dstart++; }  // FCOMMENT
+  if (flg & 0x02) dstart += 2;              // FHCRC
+  if (dstart + 8 > n) { Serial.println("[ALERTS] gzip: bad header"); return false; }
+
+  const size_t isize = (size_t)p[n - 4] | ((size_t)p[n - 3] << 8) |
+                       ((size_t)p[n - 2] << 16) | ((size_t)p[n - 1] << 24);
+  if (isize == 0 || isize > ALERTS_GZ_MAX_OUT) {
+    Serial.printf("[ALERTS] gzip: bad ISIZE %u\n", (unsigned)isize);
+    return false;
+  }
+
+  char* buf = (char*)malloc(isize + 1);     // +1 for the NUL terminator
+  if (!buf) {
+    Serial.printf("[ALERTS] gzip: out of memory (%u bytes), min free %u\n",
+                  (unsigned)isize,
+                  (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_DEFAULT));
+    return false;
+  }
+  unsigned long destLen = (unsigned long)isize;
+  unsigned long srcLen = (unsigned long)(n - dstart - 8);   // skip the trailer
+  const int rc = puff((unsigned char*)buf, &destLen, p + dstart, &srcLen);
+  if (rc != 0 || destLen != isize) {
+    Serial.printf("[ALERTS] gzip: inflate failed (rc=%d, %u of %u bytes)\n",
+                  rc, (unsigned)destLen, (unsigned)isize);
+    free(buf);
+    return false;
+  }
+  buf[isize] = 0;
+  out = buf;
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -561,13 +564,25 @@ bool alertsFetch() {
            6, (double)userSettings.lat, (double)userSettings.lon);
 
   String body;
-  const int code = alertsGetCapped(url, body, ALERTS_BODY_CAP);
+  const int code = alertsGetCapped(url, body);
   if (code != HTTP_CODE_OK) {
     Serial.printf("[ALERTS] fetch failed (HTTP %d)%s, cache kept\n", code,
                   code < 0 ? " [truncated]" : "");
     gLastAttemptFailed = true;
     return false;
   }
+
+  // NWS gzips when asked (~5 KB instead of ~31 KB): inflate into an
+  // exact-size buffer first; a plain body parses straight from `body`.
+  const bool isGzip = body.length() >= 2 &&
+                      (uint8_t)body[0] == 0x1f && (uint8_t)body[1] == 0x8b;
+  char* plain = nullptr;
+  const char* input = body.c_str();
+  if (isGzip && !alertsInflateGzip(body, plain)) {
+    gLastAttemptFailed = true;   // reason already logged
+    return false;
+  }
+  if (plain) input = plain;
 
   // Keep only features[].properties: geometry/polygon, @context and the id
   // links are skipped, which is what keeps the parsed document small.
@@ -580,16 +595,19 @@ bool alertsFetch() {
 
   JsonDocument doc;
   const ArduinoJson::DeserializationError err = ArduinoJson::deserializeJson(
-      doc, body.c_str(), ArduinoJson::DeserializationOption::Filter(filter));
+      doc, input, ArduinoJson::DeserializationOption::Filter(filter));
+  free(plain);   // the filtered document owns copies of everything it kept
   if (err) {
-    // The body was complete (alertsGetCapped guarantees length == bytes read
-    // and the framing ran to its end), so a failure here points at the
-    // content. Dump size, tail and the deepest heap dip to pinpoint it.
+    // The body was complete (alertsGetCapped verifies it against
+    // Content-Length), so a failure here points at the content. Dump size,
+    // tail and the deepest heap dip to pinpoint it.
     const unsigned blen = (unsigned)body.length();
-    Serial.printf("[ALERTS] parse failed: %s, body %u bytes, min free %u, tail: %.24s\n",
-                  err.c_str(), blen,
+    const char* tail = isGzip ? "<gzip>"
+                    : (blen > 24 ? body.c_str() + blen - 24 : body.c_str());
+    Serial.printf("[ALERTS] parse failed: %s, body %u bytes%s, min free %u, tail: %s\n",
+                  err.c_str(), blen, isGzip ? " (gz)" : "",
                   (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_DEFAULT),
-                  blen > 24 ? body.c_str() + blen - 24 : body.c_str());
+                  tail);
     gLastAttemptFailed = true;
     return false;
   }
