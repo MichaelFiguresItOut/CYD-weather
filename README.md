@@ -393,7 +393,8 @@ observation as the displayed temperature — `nwsFeelsLikeF()` in
 `src/nws_station.cpp`, mirrored 1:1 in `test/nws/test_feels.py`. Two of the
 rules are the NWS-published indices. The moderate-range rule extends the
 published wind-chill formula upward — NWS publishes no index for
-50F < T < 80F.
+50F < T < 80F. (The wind term has one gap-fill: when the NWS observation
+omits wind, a fresh local METAR supplies it — see "Wind source" below.)
 
 Precedence (first match wins):
 
@@ -417,7 +418,19 @@ Precedence (first match wins):
    band humidity index, and below 80F humidity's comfort effect is marginal.
 4. **Air temperature** — cold without enough wind, hot without enough
    humidity, or missing/invalid wind (non-finite, negative) in the moderate
-   range.
+   range — and no fresh METAR wind to fill in (see below).
+
+Wind source and the METAR gap-fill: the wind-chill term uses the NWS
+observation's own sustained wind. When that observation omits wind — the
+current KLGA gap, where `windSpeed`/`windDirection` report null while
+temperature, gusts and humidity keep flowing — a fresh local METAR supplies
+it instead: `metarWindMph()` in `src/metar.cpp` parses the sustained-speed
+wind group (gusts excluded; KT/MPH/MPS/KMH converted to mph) out of the
+KJRB/KLGA/KEWR report the dashboard already fetches each cycle, KJRB
+(nearest) preferred, observations ≤ 90 min old. Temperature and humidity
+always stay on the NWS observation, and once NWS resumes reporting wind its
+value takes precedence again automatically. Outside the METAR radius (or
+with no fresh METAR), missing wind still falls through to rule 4.
 
 Why the wind-chill extension (changed 2026-12-08): the moderate band
 previously used the Steadman (1984) shade apparent temperature

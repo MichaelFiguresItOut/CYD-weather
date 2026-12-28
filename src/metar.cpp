@@ -170,3 +170,58 @@ int metarSkyCover(const char* raw) {
   }
   return cover;
 }
+
+// ---------------------------------------------------------------------------
+//  METAR wind group -> sustained wind speed (mph)
+// ---------------------------------------------------------------------------
+//  Wind-group grammar (FMH-1): dddffGfmfm<unit> or VRBff<unit>, where ddd is
+//  the direction (VRB = variable), ff the sustained speed and Gfm the gusts.
+//  Gusts are excluded: the wind-chill formula uses sustained wind. The unit
+//  is converted to mph; a report without a well-formed wind group yields NaN
+//  (callers treat that as "no wind available").
+
+static bool metarAllDigits(const char* s, int n) {
+  for (int i = 0; i < n; i++)
+    if (s[i] < '0' || s[i] > '9') return false;
+  return true;
+}
+
+float metarWindMph(const char* raw) {
+  if (!raw || !*raw) return NAN;
+  const char* s = raw;
+  while (*s) {
+    while (*s == ' ') s++;
+    if (!*s) break;
+    const char* b = s;                        // token start
+    while (*s && *s != ' ') s++;              // s = token end
+    const int len = (int)(s - b);
+
+    // Wind unit suffix -> mph multiplier. No other METAR group ends in one
+    // of these (visibility is SM/km, pressures are in/hPa, ...), so a unit
+    // hit plus the grammar checks below identify the wind group safely.
+    float mult = NAN;
+    int   ulen = 0;
+    if      (len >= 4 && strncmp(s - 4, "KM/H", 4) == 0) { mult = 0.621371f; ulen = 4; }
+    else if (len >= 3 && strncmp(s - 3, "KMH",   3) == 0) { mult = 0.621371f; ulen = 3; }
+    else if (len >= 3 && strncmp(s - 3, "MPS",   3) == 0) { mult = 2.23694f;  ulen = 3; }
+    else if (len >= 3 && strncmp(s - 3, "MPH",   3) == 0) { mult = 1.0f;      ulen = 3; }
+    else if (len >= 2 && strncmp(s - 2, "KT",    2) == 0) { mult = 1.15078f;  ulen = 2; }
+    if (isnan(mult)) continue;                // not a wind-group token
+
+    // Body: ddd ff [G fm]. Direction is exactly 3 chars (digits or VRB);
+    // the sustained-speed digits run from there to 'G' (gusts) or the unit.
+    const char* unit = s - ulen;
+    if (unit - b < 5) continue;               // shorter than the dddff minimum
+    if (!(metarAllDigits(b, 3) || strncmp(b, "VRB", 3) == 0)) continue;
+    const char* q = b + 3;
+    while (q < unit && *q >= '0' && *q <= '9') q++;
+    const int sn = (int)(q - (b + 3));
+    if (sn < 2 || sn > 3) continue;           // ff is 2-3 digits
+    if (q != unit && *q != 'G') continue;     // digits must run into gust or unit
+
+    int speed = 0;
+    for (const char* c = b + 3; c < q; c++) speed = speed * 10 + (*c - '0');
+    return speed * mult;
+  }
+  return NAN;                                 // no well-formed wind group
+}

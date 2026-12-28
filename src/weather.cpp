@@ -337,6 +337,9 @@ static bool fetchWeatherRun() {   // renamed: wrapped by fetchWeather() below
   bool metarOk = false;      // fresh KJRB obs parsed
   int  kjrbCover = -1;       // sky cover from a fresh KJRB obs (-1 = none)
   String metarDesc;
+  float metarWind = NAN;     // sustained wind (mph) from a fresh METAR, for
+                             // the feels-like wind-chill term when the NWS
+                             // observation omits wind (current KLGA gap)
   bool kjrbRain = false, lgaRain = false, ewrRain = false;   // precip in fresh obs
   if (metarApplies) {
     WiFiClientSecure mClient;
@@ -384,6 +387,12 @@ static bool fetchWeatherRun() {   // renamed: wrapped by fetchWeather() below
               lgaRain = true;
             } else if (rain && strcmp(id, "KEWR") == 0) {
               ewrRain = true;
+            }
+            // Feels-like wind gap-fill: KJRB (nearest station) takes
+            // precedence; KLGA/KEWR fill in only while no wind is known yet.
+            const float w = metarWindMph(raw);
+            if (!isnan(w) && (strcmp(id, "KJRB") == 0 || isnan(metarWind))) {
+              metarWind = w;
             }
           }
         }
@@ -461,12 +470,24 @@ static bool fetchWeatherRun() {   // renamed: wrapped by fetchWeather() below
     }
     if (used >= 0) {
       const float tempF = cand[used].obsTempC * 9.0f / 5.0f + 32.0f;   // C->F, the existing convention
+      // Feels-like wind: the NWS observation's own wind when present. When
+      // it omits wind (current KLGA gap: windSpeed/windDirection null), the
+      // fresh local METAR's sustained wind fills in so wind chill still works.
+      // Temp and humidity always stay on the NWS observation; once NWS
+      // resumes reporting wind, its value takes precedence again.
+      float feelsWind = cand[used].obsWindMph;
+      bool  windFromMetar = false;
+      if (isnan(feelsWind) && !isnan(metarWind)) {
+        feelsWind     = metarWind;
+        windFromMetar = true;
+      }
       wx.temp       = tempF;
-      wx.feelsLike  = nwsFeelsLikeF(tempF, cand[used].obsWindMph, cand[used].obsRelHum);
+      wx.feelsLike  = nwsFeelsLikeF(tempF, feelsWind, cand[used].obsRelHum);
       wx.lastUpdateEpoch = (time_t)cand[used].obsEpochSec;   // observation time, not fetch time
       snprintf(wx.nwsSourceId, sizeof(wx.nwsSourceId), "%s", cand[used].id);
-      Serial.printf("[NWS] dashboard temp from %s (%s)\n", cand[used].id,
-                    strcmp(cand[used].id, userSettings.nwsStationId) == 0 ? "preferred" : "backup");
+      Serial.printf("[NWS] dashboard temp from %s (%s)%s\n", cand[used].id,
+                    strcmp(cand[used].id, userSettings.nwsStationId) == 0 ? "preferred" : "backup",
+                    windFromMetar ? " wind from METAR (NWS obs omits it)" : "");
     } else {
       Serial.println("[NWS] no usable station observation; keeping Open-Meteo temp");
     }
